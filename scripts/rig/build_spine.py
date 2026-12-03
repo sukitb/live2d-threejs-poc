@@ -157,14 +157,69 @@ def find_bust(layer, alpha, rgb, midline_x):
     return out
 
 
+def match_source(layers, src_dir, source_path, margin=3.0):
+    """Fix See-through's draw order against the original image.
+
+    Its pseudo-depth sometimes puts a layer above parts that cover it in the source (a neck over the
+    collar), and it inpaints parts the source never shows (the far ear) on top of the face. For each
+    layer that makes the composite differ more from the source than leaving it out, try every draw
+    position and keep the best; hide it when no position beats leaving it out.
+    Returns (reordered layers, names of layers to hide)."""
+    src = np.asarray(Image.open(source_path).convert("RGBA"), dtype=np.float32)
+    height, width = src.shape[:2]
+    target = src[..., :3] * (src[..., 3:4] / 255)  # premultiplied
+    planes = []
+    for l in layers:  # each layer resized to source pixels and placed on a full-size canvas
+        im = Image.open(os.path.join(src_dir, l["file"])).convert("RGBA")
+        im = im.resize((max(1, round(l["w"] * l["scale"])), max(1, round(l["h"] * l["scale"]))), Image.LANCZOS)
+        canvas = Image.new("RGBA", (width, height))
+        canvas.alpha_composite(im, (round(l["x"]), round(l["y"])))
+        planes.append(np.asarray(canvas, dtype=np.float32))
+
+    def error(order, i, crop):
+        rgb = np.zeros(target[crop].shape, np.float32)
+        alpha = np.zeros(rgb.shape[:2] + (1,), np.float32)
+        for k in order:
+            p = planes[k][crop]
+            a = p[..., 3:4] / 255
+            rgb = p[..., :3] * a + rgb * (1 - a)
+            alpha = a + alpha * (1 - a)
+        return float(np.abs(rgb * alpha - target[crop]).mean(-1)[planes[i][crop][..., 3] > 20].mean())
+
+    order, hidden = list(range(len(layers))), set()
+    for i in range(len(layers)):
+        ys, xs = np.nonzero(planes[i][..., 3] > 20)
+        if len(xs) < 50:
+            continue
+        crop = (slice(ys.min(), ys.max() + 1), slice(xs.min(), xs.max() + 1))
+        rest = [k for k in order if k != i]
+        without = error(rest, i, crop)
+        if error(order, i, crop) <= without + margin:
+            continue
+        err, pos = min((error(rest[:p] + [i] + rest[p:], i, crop), p) for p in range(len(rest) + 1))
+        name = layers[i]["name"]
+        if err + margin < without:
+            order = rest[:pos] + [i] + rest[pos:]
+            above = layers[rest[pos - 1]]["name"] if pos else "(bottom)"
+            print(f"source check: moved {name} above {above}")
+        else:
+            hidden.add(name)
+            print(f"source check: hid {name} (not visible in the source)")
+    return [layers[k] for k in order], hidden
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("layers_dir")
     ap.add_argument("out_dir")
     ap.add_argument("id")
+    ap.add_argument("--source", help="the image sent to See-through; fixes draw order and hides layers it never shows")
     a = ap.parse_args()
 
     layers = json.load(open(os.path.join(a.layers_dir, "layers.json")))["layers"]
+    hidden = set()
+    if a.source:
+        layers, hidden = match_source(layers, a.layers_dir, a.source)
     pixels = {l["name"]: np.array(Image.open(os.path.join(a.layers_dir, l["file"])).convert("RGBA")) for l in layers}
     src_w = max(l["x"] + l["w"] * l["scale"] for l in layers)
     src_h = max(l["y"] + l["h"] * l["scale"] for l in layers)
@@ -262,7 +317,8 @@ def main():
         name, bone = os.path.splitext(l["file"])[0], bone_for(l["name"])
         rx, ry = rects[l["name"]]
         atlas += [name, f"bounds:{rx},{ry},{l['w']},{l['h']}"]
-        slots.append({"name": name, "bone": bone, "attachment": name})
+        # hidden layers keep their attachment in the skin so an animation can still show them
+        slots.append({"name": name, "bone": bone, **({} if l["name"] in hidden else {"attachment": name})})
         alpha = pixels[l["name"]][..., 3]
         if l["name"] in hair_rigs:
             att = weighted_mesh(l, alpha, bones, hair_weights(*hair_rigs[l["name"]]), spine)
