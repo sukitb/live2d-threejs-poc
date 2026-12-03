@@ -1,25 +1,30 @@
 # Build a Spine 4.2 skeleton (JSON + atlas + one texture page) from a See-through layer export
 # (layers.json + PNGs, as written by scripts/seethrough/export_layers.py or serverless_run.py).
 #
-# The rig is generic for a front-facing standing character: rigid region attachments on a small
-# bone tree, physics on hair and earrings, and one looping `idle` animation (breathing, head sway,
-# blink). Pivots are estimated from the layer bounding boxes.
+# Generic rig for a front-facing standing character:
+# - rigid region attachments on a small bone tree for most layers;
+# - front/back hair as weighted meshes on left/right 3-bone chains with physics, so strands bend
+#   instead of the whole hair swinging as one plate;
+# - topwear as a weighted mesh with two chest bones (physics) found from the bright bust area;
+# - one looping `idle` animation: breathing, head sway, blink, and a gentle wind on the hair.
 #
-#   uv run --no-project --with pillow python scripts/rig/build_spine.py LAYERS_DIR OUT_DIR ID
+#   uv run --no-project --with pillow --with numpy python scripts/rig/build_spine.py LAYERS_DIR OUT_DIR ID
 # writes OUT_DIR/ID.json, OUT_DIR/ID.atlas, OUT_DIR/ID.png (load in the viewer as `ID`).
 import argparse
 import json
 import math
 import os
 
+import numpy as np
 from PIL import Image
 
 SPINE_VERSION = "4.2.43"  # any 4.2.x; the runtime only checks major.minor
 PAGE_W, PAD = 2048, 2
+MESH_CELL = 24  # mesh grid spacing in layer pixels
 
-# layer name (prefix) -> bone; first match wins, unmatched layers go to "hips"
+# layer name (prefix) -> bone of its slot; first match wins, unmatched layers go to "hips"
 SLOT_BONE = [
-    ("back hair", "hair_back"), ("front hair", "hair_front"), ("earwear", "earrings"),
+    ("back hair", "head"), ("front hair", "head"), ("earwear", "earrings"),
     ("eyewhite-l", "eye_l"), ("irides-l", "eye_l"), ("eyelash-l", "eye_l"),
     ("eyewhite-r", "eye_r"), ("irides-r", "eye_r"), ("eyelash-r", "eye_r"),
     ("mouth", "mouth"), ("face", "head"), ("nose", "head"), ("ears", "head"),
@@ -48,6 +53,38 @@ class Box:
         self.w, self.h = self.x1 - self.x0, self.y1 - self.y0
 
 
+class Bones:
+    """Setup-pose bones given in world space (skeleton units, degrees); emits parent-local JSON."""
+
+    def __init__(self):
+        self.world = {}  # name -> (parent, x, y, rotation, length)
+
+    def add(self, name, parent, pos, rotation=0.0, length=0.0):
+        self.world[name] = (parent, pos[0], pos[1], rotation, length)
+
+    def __contains__(self, name):
+        return name in self.world
+
+    def to_local(self, bone, x, y):
+        """World point -> bone-local point (setup pose; bones carry no scale)."""
+        _, bx, by, rot, _ = self.world[bone]
+        r = math.radians(-rot)
+        dx, dy = x - bx, y - by
+        return dx * math.cos(r) - dy * math.sin(r), dx * math.sin(r) + dy * math.cos(r)
+
+    def json(self):
+        out = []
+        for name, (parent, x, y, rot, length) in self.world.items():
+            b = {"name": name}
+            if parent:
+                lx, ly = self.to_local(parent, x, y)
+                b.update(parent=parent, x=round(lx, 2), y=round(ly, 2), rotation=round(rot - self.world[parent][3], 3))
+            if length:
+                b["length"] = round(length, 1)
+            out.append(b)
+        return out
+
+
 def pack(layers, src_dir):
     """Shelf-pack every layer PNG into one page; returns page image and region rects."""
     order = sorted(layers, key=lambda l: -l["h"])
@@ -67,6 +104,59 @@ def pack(layers, src_dir):
     return page, rects
 
 
+def weighted_mesh(layer, alpha, bones, weights_at, to_spine):
+    """Grid mesh over the layer's opaque cells; each vertex skinned by weights_at(source_x, source_y)."""
+    w, h, s = layer["w"], layer["h"], layer["scale"]
+    nx, ny = max(1, math.ceil(w / MESH_CELL)), max(1, math.ceil(h / MESH_CELL))
+    gx = [round(i * w / nx) for i in range(nx + 1)]
+    gy = [round(j * h / ny) for j in range(ny + 1)]
+    index, uvs, vertices, triangles = {}, [], [], []
+
+    def vertex(i, j):
+        if (i, j) not in index:
+            index[(i, j)] = len(index)
+            uvs.extend([gx[i] / w, gy[j] / h])
+            sx, sy = layer["x"] + gx[i] * s, layer["y"] + gy[j] * s
+            x, y = to_spine(sx, sy)
+            influences = [(b, wt) for b, wt in weights_at(sx, sy).items() if wt > 0.01]
+            total = sum(wt for _, wt in influences)
+            vertices.append(len(influences))
+            for b, wt in influences:
+                lx, ly = bones.to_local(b, x, y)
+                vertices.extend([list(bones.world).index(b), round(lx, 2), round(ly, 2), round(wt / total, 4)])
+        return index[(i, j)]
+
+    for j in range(ny):
+        for i in range(nx):
+            cell = alpha[max(0, gy[j] - 1):gy[j + 1] + 1, max(0, gx[i] - 1):gx[i + 1] + 1]
+            if cell.size and cell.max() > 8:
+                a, b, c, d = vertex(i, j), vertex(i + 1, j), vertex(i + 1, j + 1), vertex(i, j + 1)
+                triangles += [a, b, c, a, c, d]
+    return {"type": "mesh", "uvs": [round(v, 5) for v in uvs], "triangles": triangles,
+            "vertices": vertices, "hull": 0, "width": w, "height": h}
+
+
+def find_bust(layer, alpha, rgb, midline_x):
+    """Centers/radii (source px) of the two bright bust areas in the topwear layer, or None.
+    Looks for light pixels in the 25–50 % height band, split at the body midline."""
+    h, w = alpha.shape
+    lum = rgb.mean(-1)
+    mask = (lum > 185) & (alpha > 200)
+    mask[: int(0.25 * h)] = False
+    mask[int(0.5 * h):] = False
+    mid = (midline_x - layer["x"]) / layer["scale"]
+    mask[:, : max(0, int(mid - 0.32 * w))] = False
+    mask[:, int(mid + 0.32 * w):] = False
+    out = []
+    for side in (np.arange(w) < mid, np.arange(w) >= mid):
+        ys, xs = np.nonzero(mask & side[None, :])
+        if len(xs) < 0.005 * w * h:
+            return None
+        s = layer["scale"]
+        out.append((layer["x"] + xs.mean() * s, layer["y"] + ys.mean() * s, math.sqrt(len(xs) / math.pi) * s))
+    return out
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("layers_dir")
@@ -75,50 +165,92 @@ def main():
     a = ap.parse_args()
 
     layers = json.load(open(os.path.join(a.layers_dir, "layers.json")))["layers"]
+    pixels = {l["name"]: np.array(Image.open(os.path.join(a.layers_dir, l["file"])).convert("RGBA")) for l in layers}
     src_w = max(l["x"] + l["w"] * l["scale"] for l in layers)
     src_h = max(l["y"] + l["h"] * l["scale"] for l in layers)
-    cx_img = sum(Box(layers, n).cx for n in ("face", "topwear")) / 2
+    names = {l["name"] for l in layers}
+    face, neck, top, bottom = (Box(layers, n) for n in ("face", "neck", "topwear", "bottomwear"))
+    cx_img = (face.cx + top.cx) / 2
 
     def spine(px, py):  # source px (y down) -> skeleton units (y up, origin between the feet)
         return px - cx_img, src_h - py
 
-    # ---- bone pivots (world, skeleton units) and world rotations ----
-    face, neck, top, bottom = (Box(layers, n) for n in ("face", "neck", "topwear", "bottomwear"))
-    hair_f, hair_b = Box(layers, "front hair"), Box(layers, "back hair")
-    eye_l, eye_r = Box(layers, "eyewhite-l", "irides-l", "eyelash-l"), Box(layers, "eyewhite-r", "irides-r", "eyelash-r")
-    world = {  # name: (parent, (x, y), rotation, length)
-        "root": (None, (0, 0), 0, 0),
-        "hips": ("root", spine(bottom.cx, bottom.y0), 0, 0),
-        "torso": ("hips", spine(top.cx, bottom.y0), 90, top.h),
-        "neck": ("torso", spine(neck.cx, neck.y1 - neck.h * 0.25), 90, neck.h * 0.5),
-        "head": ("neck", spine(face.cx, neck.y0 + neck.h * 0.35), 90, face.h),
-        "hair_front": ("head", spine(hair_f.cx, hair_f.y0 + hair_f.h * 0.15), -90, hair_f.h * 0.85),
-        "hair_back": ("head", spine(hair_b.cx, hair_b.y0 + hair_b.h * 0.15), -90, hair_b.h * 0.85),
-        "eye_l": ("head", spine(eye_l.cx, eye_l.cy), 0, 0),
-        "eye_r": ("head", spine(eye_r.cx, eye_r.cy), 0, 0),
-        "mouth": ("head", spine(Box(layers, "mouth").cx, Box(layers, "mouth").cy), 0, 0),
-    }
-    if any(l["name"].startswith("earwear") for l in layers):
-        ear = Box(layers, "earwear")
-        world["earrings"] = ("head", spine(ear.cx, ear.y0), -90, ear.h)
+    # ---- bones ----
+    bones = Bones()
+    bones.add("root", None, (0, 0))
+    bones.add("hips", "root", spine(bottom.cx, bottom.y0))
+    bones.add("torso", "hips", spine(top.cx, bottom.y0), 90, top.h)
+    bones.add("neck", "torso", spine(neck.cx, neck.y1 - neck.h * 0.25), 90, neck.h * 0.5)
+    bones.add("head", "neck", spine(face.cx, neck.y0 + neck.h * 0.35), 90, face.h)
     for side in ("l", "r"):
-        if any(l["name"] == f"handwear-{side}" for l in layers):
+        eye = Box(layers, f"eyewhite-{side}", f"irides-{side}", f"eyelash-{side}")
+        bones.add(f"eye_{side}", "head", spine(eye.cx, eye.cy))
+    mouth = Box(layers, "mouth")
+    bones.add("mouth", "head", spine(mouth.cx, mouth.cy))
+    if "earwear" in names:
+        ear = Box(layers, "earwear")
+        bones.add("earrings", "head", spine(ear.cx, ear.y0), -90, ear.h)
+    for side in ("l", "r"):
+        if f"handwear-{side}" in names:
             arm = Box(layers, f"handwear-{side}")
             inner = arm.x0 if arm.cx > top.cx else arm.x1  # shoulder: top edge, body side
-            world[f"arm_{side}"] = ("torso", spine((inner + arm.cx) / 2, arm.y0 + arm.h * 0.05), -90, arm.h)
+            bones.add(f"arm_{side}", "torso", spine((inner + arm.cx) / 2, arm.y0 + arm.h * 0.05), -90, arm.h)
 
-    bones = []
-    for name, (parent, (wx, wy), rot, length) in world.items():
-        b = {"name": name}
-        if parent:
-            _, (px, py), prot, _ = world[parent]
-            r = math.radians(-prot)
-            dx, dy = wx - px, wy - py
-            b.update(parent=parent, x=round(dx * math.cos(r) - dy * math.sin(r), 2),
-                     y=round(dx * math.sin(r) + dy * math.cos(r), 2), rotation=rot - prot)
-        if length:
-            b["length"] = round(length, 1)
-        bones.append(b)
+    # Hair: per layer, a left and a right chain of 3 bones hanging from the scalp line.
+    hair_rigs = {}  # layer name -> (box, scalp, chain prefix)
+    for layer_name, prefix, scalp in (("front hair", "hairF", 0.22), ("back hair", "hairB", 0.3)):
+        if layer_name not in names:
+            continue
+        box = Box(layers, layer_name)
+        seg = (1 - scalp) / 3
+        for side, fx in (("l", -0.25), ("r", 0.25)):
+            parent = "head"
+            for k in range(3):
+                bone = f"{prefix}_{side}{k + 1}"
+                bones.add(bone, parent, spine(box.cx + fx * box.w, box.y0 + (scalp + k * seg) * box.h), -90, seg * box.h)
+                parent = bone
+        hair_rigs[layer_name] = (box, scalp, prefix)
+
+    tw = next(l for l in layers if l["name"] == "topwear")
+    bust = find_bust(tw, pixels["topwear"][..., 3], pixels["topwear"][..., :3].astype(float), neck.cx)
+    if bust:
+        for side, (bx, by, _) in zip(("l", "r"), bust):
+            bones.add(f"chest_{side}", "torso", spine(bx, by))
+    else:
+        print("bust area not found in topwear: chest stays rigid")
+
+    def hair_weights(box, scalp, prefix):
+        seg = (1 - scalp) / 3
+        centers = [scalp / 2] + [scalp + (k + 0.5) * seg for k in range(3)]
+
+        def at(sx, sy):
+            t = min(max((sy - box.y0) / box.h, centers[0]), centers[-1])
+            i = max(k for k in range(3) if centers[k] <= t)
+            f = (t - centers[i]) / (centers[i + 1] - centers[i])
+            right = 1 / (1 + math.exp(-(sx - box.cx) / (0.12 * box.w)))
+            out = {}
+            for k, wt in ((i, 1 - f), (i + 1, f)):
+                if k == 0:
+                    out["head"] = out.get("head", 0) + wt
+                else:
+                    out[f"{prefix}_r{k}"] = out.get(f"{prefix}_r{k}", 0) + wt * right
+                    out[f"{prefix}_l{k}"] = out.get(f"{prefix}_l{k}", 0) + wt * (1 - right)
+            return out
+        return at
+
+    def chest_weights(sx, sy):
+        out, total = {}, 0.0
+        for side, (bx, by, r) in zip(("l", "r"), bust):
+            u = math.hypot(sx - bx, sy - by) / (1.6 * r)
+            wt = (1 - u * u) ** 2 if u < 1 else 0.0
+            if wt:
+                out[f"chest_{side}"] = wt
+                total += wt
+        if total > 1:
+            out = {k: v / total for k, v in out.items()}
+            total = 1
+        out["torso"] = 1 - total
+        return out
 
     # ---- slots, attachments, atlas ----
     os.makedirs(a.out_dir, exist_ok=True)
@@ -130,54 +262,77 @@ def main():
         name, bone = os.path.splitext(l["file"])[0], bone_for(l["name"])
         rx, ry = rects[l["name"]]
         atlas += [name, f"bounds:{rx},{ry},{l['w']},{l['h']}"]
-        _, (bx, by), brot, _ = world[bone]
-        cx, cy = spine(l["x"] + l["w"] * l["scale"] / 2, l["y"] + l["h"] * l["scale"] / 2)
-        r = math.radians(-brot)
-        dx, dy = cx - bx, cy - by
         slots.append({"name": name, "bone": bone, "attachment": name})
-        attachments[name] = {name: {
-            "x": round(dx * math.cos(r) - dy * math.sin(r), 2), "y": round(dx * math.sin(r) + dy * math.cos(r), 2),
-            "rotation": -brot, "scaleX": l["scale"], "scaleY": l["scale"], "width": l["w"], "height": l["h"]}}
+        alpha = pixels[l["name"]][..., 3]
+        if l["name"] in hair_rigs:
+            att = weighted_mesh(l, alpha, bones, hair_weights(*hair_rigs[l["name"]]), spine)
+        elif l["name"] == "topwear" and bust:
+            att = weighted_mesh(l, alpha, bones, chest_weights, spine)
+        else:
+            x, y = bones.to_local(bone, *spine(l["x"] + l["w"] * l["scale"] / 2, l["y"] + l["h"] * l["scale"] / 2))
+            att = {"x": round(x, 2), "y": round(y, 2), "rotation": -bones.world[bone][3],
+                   "scaleX": l["scale"], "scaleY": l["scale"], "width": l["w"], "height": l["h"]}
+        attachments[name] = {name: att}
     with open(os.path.join(a.out_dir, f"{a.id}.atlas"), "w") as f:
         f.write("\n".join(atlas) + "\n")
 
-    # ---- physics: hair and earrings follow head motion ----
-    physics = [
-        {"name": "hair_front", "bone": "hair_front", "rotate": 1, "inertia": 0.5, "strength": 160, "damping": 0.85, "mass": 1.2},
-        {"name": "hair_back", "bone": "hair_back", "rotate": 1, "inertia": 0.6, "strength": 120, "damping": 0.85, "mass": 1.5},
-    ]
-    if "earrings" in world:
+    # ---- physics ----
+    physics = []
+    for _, _, prefix in hair_rigs.values():
+        for side in ("l", "r"):
+            for k, strength in ((1, 140), (2, 110), (3, 90)):  # looser toward the tips
+                physics.append({"name": f"{prefix}_{side}{k}", "bone": f"{prefix}_{side}{k}", "rotate": 1,
+                                "inertia": 0.5, "strength": strength, "damping": 0.85, "mass": 1})
+    if "earrings" in bones:
         physics.append({"name": "earrings", "bone": "earrings", "rotate": 1, "inertia": 1, "strength": 60, "damping": 0.8, "mass": 1})
+    if bust:
+        for side in ("l", "r"):
+            physics.append({"name": f"chest_{side}", "bone": f"chest_{side}", "x": 0.4, "y": 1,
+                            "inertia": 0.8, "strength": 90, "damping": 0.7, "mass": 1.5})
 
     # ---- idle animation (3 s loop) ----
     dur, n = 3.0, 24
 
-    def wave(amp, phase=0.0, base=0.0):
-        return [round(base + amp * math.sin(2 * math.pi * (i / n + phase)), 4) for i in range(n + 1)]
+    def times():
+        return [round(dur * i / n, 4) for i in range(n + 1)]
+
+    def wave(amp, phase=0.0, base=0.0, sharp=1.0):
+        # sharp > 1 makes the inhale quicker than the exhale (a breath, not a pure sine)
+        return [round(base + amp * math.copysign(abs(math.sin(2 * math.pi * (i / n + phase))) ** (1 / sharp),
+                                                 math.sin(2 * math.pi * (i / n + phase))), 4) for i in range(n + 1)]
 
     def keys1(values):
-        return [{"time": round(dur * i / n, 4), "value": v} for i, v in enumerate(values)]
+        return [{"time": t, "value": v} for t, v in zip(times(), values)]
 
     def keys2(xs, ys):
-        return [{"time": round(dur * i / n, 4), "x": x, "y": y} for i, (x, y) in enumerate(zip(xs, ys))]
+        return [{"time": t, "x": x, "y": y} for t, x, y in zip(times(), xs, ys)]
 
-    ones = [1.0] * (n + 1)
+    zeros, ones = [0.0] * (n + 1), [1.0] * (n + 1)
     blink = [{"time": 0, "x": 1, "y": 1}, {"time": 1.9, "x": 1, "y": 1}, {"time": 1.96, "x": 1, "y": 0.1},
              {"time": 2.02, "x": 1, "y": 0.1}, {"time": 2.1, "x": 1, "y": 1}, {"time": dur, "x": 1, "y": 1}]
+    breath = wave(1.0, 0, sharp=1.6)
     idle = {"bones": {
-        # torso bone points up, so its local x axis is vertical: scale x = chest rise
-        "torso": {"scale": keys2(wave(0.008, 0, 1), ones)},
-        "head": {"rotate": keys1(wave(1.2, 0.15)), "translate": keys2([0] * (n + 1), wave(1.5, 0.05))},
+        # torso points up: its local x axis is vertical, so scale x is the chest rising;
+        # its translate is in hips space (unrotated), so y lifts the upper body
+        "torso": {"scale": keys2([1 + 0.008 * b for b in breath], ones),
+                  "translate": keys2(zeros, [2.0 * b for b in breath])},
+        "head": {"rotate": keys1(wave(1.8, 0.15)), "translate": keys2(wave(1.5, 0.05), wave(1.2, 0.3))},
         "eye_l": {"scale": blink}, "eye_r": {"scale": blink},
     }}
+    if bust:  # translate is in torso space (x axis up); scale in chest-bone space (world-aligned, y up)
+        for side in ("l", "r"):
+            idle["bones"][f"chest_{side}"] = {"translate": keys2([3.0 * b for b in breath], zeros),
+                                              "scale": keys2(ones, [1 + 0.015 * b for b in breath])}
     for side, sign in (("l", 1), ("r", -1)):
-        if f"arm_{side}" in world:
+        if f"arm_{side}" in bones:
             idle["bones"][f"arm_{side}"] = {"rotate": keys1(wave(0.6 * sign, 0.1))}
+    if hair_rigs:  # a light breeze so the strands keep moving even when the head is nearly still
+        idle["physics"] = {c["name"]: {"wind": keys1(wave(6.0, 0.4))} for c in physics if c["name"].startswith("hair")}
 
     skeleton = {
         "skeleton": {"spine": SPINE_VERSION, "x": -cx_img, "y": 0, "width": round(src_w), "height": round(src_h),
                      "images": "./", "audio": ""},
-        "bones": bones,
+        "bones": bones.json(),
         "slots": slots,
         "physics": physics,
         "skins": [{"name": "default", "attachments": attachments}],
@@ -185,7 +340,9 @@ def main():
     }
     with open(os.path.join(a.out_dir, f"{a.id}.json"), "w") as f:
         json.dump(skeleton, f, indent=1)
-    print(f"{len(bones)} bones, {len(slots)} slots, page {page.width}x{page.height} -> {a.out_dir}/{a.id}.*")
+    meshes = sum(1 for v in attachments.values() for att in v.values() if att.get("type") == "mesh")
+    print(f"{len(bones.world)} bones, {len(slots)} slots ({meshes} meshes), {len(physics)} physics, "
+          f"page {page.width}x{page.height} -> {a.out_dir}/{a.id}.*")
 
 
 if __name__ == "__main__":
