@@ -15,24 +15,33 @@ import time
 import zipfile
 
 LAYERDIFF_REPO = "layerdifforg/seethroughv0.0.2_layerdiff3d"
-MARIGOLD_DIR = "/models/marigold"  # baked into the image
+MARIGOLD_REPO = "24yearsold/seethroughv0.0.1_marigold"
 RUNPOD_CACHE = "/runpod-volume/huggingface-cache/hub"  # endpoint "Model" = LAYERDIFF_REPO
-
-# Must be set before huggingface_hub is imported. When RunPod has the LayerDiff weights cached on the
-# host, read them from there and never touch the network; otherwise diffusers downloads them
-# (billed as cold start, so the endpoint should always have the cached model configured).
-if os.path.isdir(os.path.join(RUNPOD_CACHE, "models--" + LAYERDIFF_REPO.replace("/", "--"))):
-    os.environ["HF_HUB_CACHE"] = RUNPOD_CACHE
-    os.environ["HF_HUB_OFFLINE"] = "1"
 
 os.chdir("/see-through")  # its code resolves assets relative to the repo root
 import runpod  # noqa: E402
+from huggingface_hub import snapshot_download  # noqa: E402
 from PIL import Image  # noqa: E402
 from utils.inference_utils import apply_layerdiff, apply_marigold, further_extr  # noqa: E402
 from utils.torch_utils import seed_everything  # noqa: E402
 
 sys.path.insert(0, "/app")
 from export_layers import export  # noqa: E402
+
+
+def layerdiff_source() -> str:
+    """Snapshot dir from Runpod's model cache (host-local, download not billed); falls back to the
+    repo id, which diffusers then downloads during the (billed) cold start."""
+    snaps = os.path.join(RUNPOD_CACHE, "models--" + LAYERDIFF_REPO.replace("/", "--"), "snapshots")
+    found = sorted(os.listdir(snaps)) if os.path.isdir(snaps) else []
+    return os.path.join(snaps, found[0]) if found else LAYERDIFF_REPO
+
+
+# The public image ships no weights, and an endpoint can cache only one model: the ~3 GB depth
+# model downloads here, once per worker cold start.
+LAYERDIFF = layerdiff_source()
+MARIGOLD = snapshot_download(MARIGOLD_REPO, local_dir="/models/marigold")
+print(f"layerdiff: {LAYERDIFF}\nmarigold: {MARIGOLD}", flush=True)
 
 _warm = False
 
@@ -57,11 +66,11 @@ def handler(job):
 
         seed_everything(seed)
         s = time.time()
-        apply_layerdiff(src, LAYERDIFF_REPO, save_dir=save_dir, seed=seed, resolution=resolution,
+        apply_layerdiff(src, LAYERDIFF, save_dir=save_dir, seed=seed, resolution=resolution,
                         disable_progressbar=True)
         t["layerdiff"] = round(time.time() - s, 1)
         s = time.time()
-        apply_marigold(src, MARIGOLD_DIR, save_dir=save_dir, seed=seed, disable_progressbar=True)
+        apply_marigold(src, MARIGOLD, save_dir=save_dir, seed=seed, disable_progressbar=True)
         t["marigold"] = round(time.time() - s, 1)
         s = time.time()
         further_extr(os.path.join(save_dir, "input"), rotate=False, save_to_psd=True, tblr_split=tblr_split)
