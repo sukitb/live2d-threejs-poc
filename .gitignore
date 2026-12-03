@@ -1,0 +1,9 @@
+node_modules/
+dist/
+# NIKKE assets are Shift Up's copyright; fetched locally via scripts/fetch-nikke.mjs
+public/l2d/
+# local secrets (HF token etc.)
+.credential
+# See-through / rig intermediates (character art)
+work/
+__pycache__/

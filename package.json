@@ -1,0 +1,21 @@
+{
+  "name": "live2d-threejs-poc",
+  "version": "1.0.0",
+  "scripts": {
+    "dev": "vite",
+    "build": "tsc && vite build",
+    "check": "tsc",
+    "fetch": "node scripts/fetch-nikke.mjs"
+  },
+  "type": "module",
+  "dependencies": {
+    "@esotericsoftware/spine-threejs": "^4.1.56",
+    "three": "^0.158.0"
+  },
+  "devDependencies": {
+    "@types/three": "^0.158.3",
+    "typescript": "^7.0.2",
+    "vite": "^8.4.1"
+  },
+  "private": "true"
+}

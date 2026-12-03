@@ -1,0 +1,24 @@
+<!doctype html>
+<html lang="en">
+	<head>
+		<meta charset="UTF-8" />
+		<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+		<title>NIKKE Spine × three.js</title>
+		<style>
+			html, body { margin: 0; height: 100%; overflow: hidden; background: #1b1d24; font: 13px system-ui, sans-serif; color: #ddd; }
+			canvas { display: block; }
+			#ui { position: fixed; top: 8px; left: 8px; display: flex; gap: 6px; align-items: center; background: #0008; padding: 6px 8px; border-radius: 6px; }
+			#ui input { width: 70px; }
+			#status { margin-left: 6px; color: #f99; }
+		</style>
+	</head>
+	<body>
+		<div id="ui">
+			<label>id <input id="char" value="c330" /></label>
+			<button id="load">load</button>
+			<select id="anim"></select>
+			<span id="status"></span>
+		</div>
+		<script type="module" src="/src/main.ts"></script>
+	</body>
+</html>
