@@ -18,7 +18,7 @@ RUN apt-get update \
 ARG SEETHROUGH_REF=fc4440db7c076518e313f378e28b1504e9886a95
 RUN git clone https://github.com/shitagaki-lab/see-through /see-through \
 	&& cd /see-through && git checkout "$SEETHROUGH_REF" \
-	&& pip install -r requirements.txt runpod==2.4.1 psd-tools \
+	&& pip install -r requirements.txt runpod==1.9.1 psd-tools==1.14.2 \
 	&& ln -sf common/assets assets \
 	&& python -c "import torch; assert torch.__version__.startswith('2.8'), torch.__version__"
 
