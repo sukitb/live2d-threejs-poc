@@ -1,6 +1,7 @@
-# RunPod Serverless worker for See-through (https://github.com/shitagaki-lab/see-through).
-# Build context: repository root (handler imports scripts/seethrough/export_layers.py).
-#   docker build --platform linux/amd64 -f serverless/seethrough/Dockerfile .
+# Runpod Serverless worker for See-through (https://github.com/shitagaki-lab/see-through);
+# handler: serverless/seethrough/handler.py. Kept at the repo root because Runpod's GitHub builder
+# defaults to ./Dockerfile with the root as build context. Rebuilds trigger on a GitHub release.
+#   docker build --platform linux/amd64 .
 #
 # Weights: the ~10 GB LayerDiff model comes from RunPod's cached-model feature (set the endpoint's
 # Model field to layerdifforg/seethroughv0.0.2_layerdiff3d: free storage, download not billed).
