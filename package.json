@@ -9,11 +9,12 @@
   },
   "type": "module",
   "dependencies": {
-    "@esotericsoftware/spine-threejs": "^4.1.56",
-    "three": "^0.158.0"
+    "@esotericsoftware/spine-threejs": "4.2.120",
+    "spine-threejs-41": "npm:@esotericsoftware/spine-threejs@4.1.56",
+    "three": "0.184.0"
   },
   "devDependencies": {
-    "@types/three": "^0.158.3",
+    "@types/three": "0.184.1",
     "typescript": "^7.0.2",
     "vite": "^8.4.1"
   },

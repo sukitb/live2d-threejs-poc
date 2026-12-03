@@ -1,17 +1,11 @@
 import * as THREE from "three";
-import {
-	AssetManager,
-	AtlasAttachmentLoader,
-	SkeletonBinary,
-	SkeletonMesh,
-	TextureAtlas,
-	ThreeJsTexture,
-	Vector2,
-} from "@esotericsoftware/spine-threejs";
-
-const RUNTIME_VERSION = "4.1";
+import { type Character, type SkeletonSource, createCharacter, jsonVersion, skelVersion } from "./runtimes";
 
 const renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true });
+// Spine art is authored and blended in sRGB. Keep three out of it: untagged textures plus a
+// "linear" output means no conversion anywhere. Tagging the atlas sRGB instead makes three decode
+// colors that spine-threejs 4.2 already premultiplied on upload, darkening semi-transparent pixels.
+renderer.outputColorSpace = THREE.LinearSRGBColorSpace;
 renderer.setPixelRatio(devicePixelRatio);
 renderer.setSize(innerWidth, innerHeight);
 document.body.appendChild(renderer.domElement);
@@ -40,24 +34,6 @@ addEventListener("resize", () => {
 	updateCamera();
 });
 
-// NIKKE atlases are exported with `pma:true`. spine-threejs 4.1 ignores that flag: its shader
-// multiplies the texture by a straight-alpha vertex color and blends with SrcAlpha, which gives
-// dark fringes. Premultiply the vertex color and let three use ONE/ONE_MINUS_SRC_ALPHA blending.
-function pmaCustomizer(params: THREE.ShaderMaterialParameters) {
-	params.premultipliedAlpha = true;
-	params.depthWrite = false;
-	params.fragmentShader = params.fragmentShader!.replace(
-		"gl_FragColor = texture2D(map, vUv)*vColor;",
-		"gl_FragColor = texture2D(map, vUv)*vec4(vColor.rgb*vColor.a, vColor.a);",
-	);
-}
-
-// Binary .skel starts with an 8-byte hash string then the editor version string, e.g. "4.1.20".
-function skelVersion(bytes: Uint8Array): string | undefined {
-	const head = new TextDecoder("latin1").decode(bytes.subarray(0, 64));
-	return head.match(/\d+\.\d+\.\d+/)?.[0];
-}
-
 const ui = {
 	char: document.querySelector<HTMLInputElement>("#char")!,
 	load: document.querySelector<HTMLButtonElement>("#load")!,
@@ -65,25 +41,36 @@ const ui = {
 	status: document.querySelector<HTMLSpanElement>("#status")!,
 };
 
-let current: SkeletonMesh | undefined;
+let current: Character | undefined;
 
-// Assets saved by scripts/fetch-nikke.mjs are used first; otherwise they stream straight from
-// nikke-db (raw.githubusercontent.com serves `Access-Control-Allow-Origin: *`).
-const SOURCES = [
-	(id: string) => `/l2d/${id}/`,
-	(id: string) => `https://raw.githubusercontent.com/Nikke-db/Nikke-db.github.io/main/l2d/${id}/`,
-];
+// Where a character can live, tried in order:
+// - NIKKE binary rig saved by scripts/fetch-nikke.mjs: public/l2d/<id>/<id>_00.{skel,atlas}
+// - generated OC rig from scripts/rig/build_spine.py: public/l2d/<id>/<id>.{json,atlas}
+// - NIKKE rig streamed from nikke-db (raw.githubusercontent.com serves CORS `*`)
+function candidates(id: string) {
+	const local = `/l2d/${id}/`;
+	const remote = `https://raw.githubusercontent.com/Nikke-db/Nikke-db.github.io/main/l2d/${id}/`;
+	return [
+		{ base: local, skeleton: `${id}_00.skel`, atlas: `${id}_00.atlas` },
+		{ base: local, skeleton: `${id}.json`, atlas: `${id}.atlas` },
+		{ base: remote, skeleton: `${id}_00.skel`, atlas: `${id}_00.atlas` },
+	];
+}
 
-async function loadAssets(id: string, skelFile: string, atlasFile: string) {
-	for (const source of SOURCES) {
-		const assets = new AssetManager(source(id));
-		assets.loadBinary(skelFile);
-		assets.loadTextureAtlas(atlasFile);
-		try {
-			await assets.loadAll();
-			return assets;
-		} catch {
-			assets.dispose();
+async function findSkeleton(id: string): Promise<SkeletonSource> {
+	for (const c of candidates(id)) {
+		const res = await fetch(c.base + c.skeleton).catch(() => undefined);
+		// Vite's dev server answers unknown paths with index.html, so a 200 alone proves nothing.
+		if (!res?.ok || res.headers.get("content-type")?.includes("text/html")) continue;
+		if (c.skeleton.endsWith(".json")) {
+			const json: unknown = await res.json();
+			const version = jsonVersion(json);
+			if (version && json && typeof json === "object")
+				return { base: c.base, atlasFile: c.atlas, skeleton: json, version };
+		} else {
+			const bytes = new Uint8Array(await res.arrayBuffer());
+			const version = skelVersion(bytes);
+			if (version) return { base: c.base, atlasFile: c.atlas, skeleton: bytes, version };
 		}
 	}
 	throw new Error(`${id} not found locally or on nikke-db`);
@@ -91,52 +78,30 @@ async function loadAssets(id: string, skelFile: string, atlasFile: string) {
 
 async function loadCharacter(id: string) {
 	ui.status.textContent = "loading…";
-	const skelFile = `${id}_00.skel`;
-	const atlasFile = `${id}_00.atlas`;
-	const assets = await loadAssets(id, skelFile, atlasFile);
-
-	const bytes = assets.require(skelFile) as Uint8Array;
-	const version = skelVersion(bytes);
-	if (!version?.startsWith(RUNTIME_VERSION + "."))
-		throw new Error(`${id} is Spine ${version ?? "?"}, runtime is ${RUNTIME_VERSION}`);
-
-	const atlas = assets.require(atlasFile) as TextureAtlas;
-	// Atlas says `filter:Linear,Linear` (no mipmaps): the 2048px page aliases badly when the model
-	// is drawn smaller than texture size. PMA textures filter correctly through mipmaps.
-	for (const page of atlas.pages) {
-		const tex = (page.texture as ThreeJsTexture).texture;
-		tex.minFilter = THREE.LinearMipmapLinearFilter;
-		tex.needsUpdate = true;
-	}
-	const data = new SkeletonBinary(new AtlasAttachmentLoader(atlas)).readSkeletonData(bytes);
+	const character = await createCharacter(await findSkeleton(id));
 
 	if (current) {
-		scene.remove(current);
+		scene.remove(current.mesh);
 		current.dispose();
 	}
-	const mesh = new SkeletonMesh(data, pmaCustomizer);
-	mesh.zOffset = 0; // depth is not written; draw order alone decides layering
-	scene.add(mesh);
-	current = mesh;
+	scene.add(character.mesh);
+	current = character;
 
-	ui.anim.replaceChildren(...data.animations.map(a => new Option(a.name, a.name)));
-	const idle = data.findAnimation("idle") ?? data.animations[0];
+	ui.anim.replaceChildren(...character.animations.map(name => new Option(name, name)));
+	const idle = character.animations.includes("idle") ? "idle" : character.animations[0];
 	if (idle) {
-		ui.anim.value = idle.name;
-		mesh.state.setAnimation(0, idle.name, true);
+		ui.anim.value = idle;
+		character.setAnimation(idle);
 	}
 
 	// Frame the setup-pose bounds.
-	mesh.skeleton.setToSetupPose();
-	mesh.skeleton.updateWorldTransform();
-	const offset = new Vector2(), size = new Vector2();
-	mesh.skeleton.getBounds(offset, size, []);
-	viewCenter.set(offset.x + size.x / 2, offset.y + size.y / 2);
-	viewHeight = Math.max(size.y, size.x * innerHeight / innerWidth) * 1.05;
+	const b = character.bounds;
+	viewCenter.set(b.x + b.w / 2, b.y + b.h / 2);
+	viewHeight = Math.max(b.h, b.w * innerHeight / innerWidth) * 1.05;
 	updateCamera();
 
 	ui.status.textContent = "";
-	console.log(`${id}: Spine ${version}, animations:`, data.animations.map(a => a.name));
+	console.log(`${id}: Spine ${character.version}, animations:`, character.animations);
 }
 
 function load() {
@@ -149,7 +114,7 @@ ui.load.onclick = load;
 ui.char.addEventListener("keydown", e => {
 	if (e.key === "Enter") load();
 });
-ui.anim.onchange = () => current?.state.setAnimation(0, ui.anim.value, true);
+ui.anim.onchange = () => current?.setAnimation(ui.anim.value);
 
 // Wheel zoom, drag pan.
 renderer.domElement.addEventListener("wheel", e => {
